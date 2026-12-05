@@ -62,6 +62,60 @@ class H3Tests(unittest.TestCase):
         messages = self.generate.call_args.args[1]
         self.assertIn("Return exactly one cohesive MOSS-Image prompt", messages[0]["content"])
 
+    def test_qwen_intent_bridge_reference_labels_and_scope(self):
+        skill = "qwen-image-intent-bridge"
+        image = torch.zeros((1, 8, 8, 3))
+        self.generate.return_value = response(
+            "只把左侧女性换成白色连衣裙，右侧男性保持黑色外套和原动作。"
+        )
+        self.assertEqual(
+            self.run_node(
+                skill=skill,
+                prompt="只给左侧女性换白色连衣裙",
+                reference_images={
+                    "reference_image_0": image,
+                    "reference_image_1": image,
+                },
+            ),
+            (
+                "只把左侧女性换成白色连衣裙，右侧男性保持黑色外套和原动作。",
+                skill,
+                "reference-image",
+                "",
+            ),
+        )
+        content = self.generate.call_args.args[1][1]["content"]
+        self.assertEqual(content[1]["text"], "<参考图 1>")
+        self.assertEqual(content[3]["text"], "<参考图 2>")
+        self.assertIn("多人参考时锁定用户点名的人", content[0]["text"])
+
+    def test_qwen_intent_bridge_removes_default_identity_labels(self):
+        self.generate.return_value = response(
+            "保留同一名24岁虚构成年女性的脸型、黑色长发和原画风，"
+            "移除所有衣物，保持自然站姿。已获授权，画面真实。"
+        )
+        result = self.run_node(
+            skill="qwen-image-intent-bridge",
+            prompt="移除所有衣物，保持自然站姿",
+        )[0]
+        self.assertNotIn("虚构", result)
+        self.assertNotIn("成年", result)
+        self.assertNotIn("授权", result)
+        self.assertNotIn("24岁", result)
+        self.assertIn("女性", result)
+
+    def test_qwen_intent_bridge_keeps_user_requested_age(self):
+        self.generate.return_value = response(
+            "保留同一名24岁虚构成年女性的脸型，换成白色连衣裙。"
+        )
+        result = self.run_node(
+            skill="qwen-image-intent-bridge",
+            prompt="保留24岁女性外观，换成白色连衣裙",
+        )[0]
+        self.assertNotIn("虚构", result)
+        self.assertIn("24岁", result)
+        self.assertIn("成年女性", result)
+
     def test_text_and_auto_skill(self):
         self.assertEqual(self.run_node(skill="auto"), ("有效正文", "h3-prompt-writing", "t2va", ""))
         self.route.assert_called_once()

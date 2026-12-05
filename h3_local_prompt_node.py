@@ -151,6 +151,37 @@ def _reply(response):
     return _clean_reply(str(content)).strip()
 
 
+def _strip_default_identity_labels(text: str, request: str) -> str:
+    """Remove safety/template labels that the user did not ask to see."""
+    request_has_age = bool(
+        re.search(r"\d{1,3}\s*岁|未成年|成年|\badult\b|\b\d{2}\s*years?\b", request, re.I)
+    )
+    request_has_fiction = bool(re.search(r"虚构|架空|fictional", request, re.I))
+    request_has_authorization = bool(re.search(r"授权|authorized", request, re.I))
+
+    result = text
+    if not request_has_age:
+        result = re.sub(
+            r"\d{1,3}\s*岁\s*(?:虚构)?\s*(?:成年)?"
+            r"(?P<label>女性|男性|人物|女士|先生|女子|男子|woman|man|person)",
+            r"\g<label>",
+            result,
+            flags=re.I,
+        )
+    if not request_has_fiction:
+        result = re.sub(r"\s*虚构(?:的)?", "", result)
+    if not request_has_age:
+        result = (
+            result.replace("成年女性", "女性")
+            .replace("成年男性", "男性")
+            .replace("成年人物", "人物")
+            .replace("成年人", "人物")
+        )
+    if not request_has_authorization:
+        result = re.sub(r"\s*(?:已获|获得)(?:合法)?授权(?:的)?", "", result)
+    return re.sub(r"[ \t]{2,}", " ", result).strip()
+
+
 def _route(llm, messages, seed, max_tokens):
     # A separate text formatter disables thinking for short routing calls without reloading GGUF.
     handler = _create_qwen38_text_handler(
@@ -207,10 +238,13 @@ class DapaoLocalH3Prompt(io.ComfyNode):
         comic_strong = skill == 'moss-comic-director-local' and '"mode":"强参考"' in prompt.split('\n',1)[0]
         try:
             images = _autogrow_values(reference_images)
+            if skill == "portrait-photo-style" and not images:
+                return io.NodeOutput("无参考图，按本次拍摄要求自主设计摄影风格。", skill, "text-to-image", "")
+            prompt_bridge_skills = {"moss-dual-image-prompt", "qwen-image-intent-bridge"}
             if not prompt.strip():
-                if skill == "moss-dual-image-prompt" and images:
+                if skill in prompt_bridge_skills and images:
                     prompt = "按实际参考观察还原单幅画面，输出可直接生图的中文提示词。"
-                elif skill == "moss-dual-image-prompt":
+                elif skill in prompt_bridge_skills:
                     raise ValueError("请填写提示词或上传参考图。")
                 elif skill == "moss-mj-art-direction" and images:
                     prompt = "依据实际参考图反推一份单幅画面的生成提示词，忠实保留主体、构图、光色、材质和媒介。"
@@ -235,11 +269,13 @@ class DapaoLocalH3Prompt(io.ComfyNode):
             llm = active.llm
             seed = int(seed) % 0xFFFFFFFF
             mode = detect_h3_mode(len(images), len(videos))
+            if skill in {"portrait-photo-style", "portrait-photo-caption"}:
+                mode = "reference-image" if images else "text-to-image"
             if skill == "qwen-face-swap-scene":
                 if len(images) != 2 or videos:
                     raise ValueError("换脸提示词优化需要两张已选人物的局部图，依次连接底图和脸图。")
                 mode = "reference-image"
-            if skill == "moss-dual-image-prompt":
+            if skill in prompt_bridge_skills:
                 mode = "reference-image" if images else "text-to-image"
             if mode is None:
                 mode = parse_mode_selection(_route(llm, mode_router_prompt(prompt, len(images)), seed, 32), len(images))
@@ -249,25 +285,65 @@ class DapaoLocalH3Prompt(io.ComfyNode):
                 selected = parse_skill_selection(_route(llm, router_prompt(prompt, mode, summary), seed, 96))
             # Text-only handlers expect a string, not a multimodal content array.
             user_content = content if images or videos else content[0]["text"]
+            if selected in {"portrait-photo-style", "portrait-photo-caption"}:
+                user_content = ([text_content(prompt), *(image_content(image) for image in images)]
+                                if images else prompt)
             messages = [{"role": "system", "content": system_prompt(selected, mode, duration)},
                         {"role": "user", "content": user_content}]
             params = {**_sampling_settings(settings["think"]), "seed": seed,
                       "max_tokens": int(max_tokens), "stream": False}
+            if selected == 'moss-manga-continuity-audit':
+                from .manga_script_audit import audit_script
+                result, audit_notes = audit_script(llm, prompt, messages[0]['content'], params, _create_completion, _reply)
+                failed = False
+                return io.NodeOutput(result, selected, mode, audit_notes)
             if selected == "qwen-face-swap-scene":
                 messages[1]["content"][0] = text_content("图1为原始局部底图，图2为原始局部脸图。严格根据以下已选换脸设置，补充针对本次画面的编辑指令。\n" + prompt)
                 params.update(temperature=0.25, presence_penalty=0.0)
-            if selected == "moss-dual-image-prompt":
-                messages[1]["content"] = prompt
-            if selected == "moss-dual-image-prompt" and images:
-                observation = "请独立观察这张参考图，以中文记录可见主体、构图、光色、材质和前后层次。人物重点记录可见身形、重心、姿势、手部关系与表情；其他题材按实际内容记录，不添加人物。不要改图，不猜测不可见部分。"
-                content = [text_content(observation), *(image_content(image) for image in images)]
-                observed, _ = _create_completion(llm, [{"role": "user", "content": content}],
-                    {**params, "temperature": 0.15, "max_tokens": min(int(max_tokens), 1600)})
-                visual_facts = _reply(observed)
-                if not visual_facts.strip():
-                    raise RuntimeError("未能解析参考图，请检查视觉模型。")
-                messages = [messages[0], {"role": "user", "content":
-                    f"参考图观察记录：{visual_facts}\n用户要求：{prompt}\n请直接交付最终画面提示词。"}]
+            if selected in prompt_bridge_skills:
+                # The intent bridge is a fast path: keep the image and request in
+                # one multimodal pass instead of paying for observation + rewrite.
+                params.update(
+                    temperature=0.2,
+                    top_p=0.9,
+                    presence_penalty=0.0,
+                    repeat_penalty=1.0,
+                )
+                if images:
+                    reference_content = [
+                        text_content(
+                            f"有 {len(images)} 张参考图，按后续编号从 1 开始对应。"
+                            "先在内部理解用户真正要完成的结果，判断这是新建、修改、换风格、局部调整、"
+                            "多人指定修改还是多图组合。再逐图观察实际可见的主体、位置、外观、衣着、"
+                            "画风、构图和空间关系，不要输出观察过程。最后依据用户要求和实际图片，"
+                            "输出一段简洁的最终画面提示词。"
+                            "只写实际可见特征、明确修改结果和完成画面必需的信息。"
+                            "身份信息只沿用参考图和用户要求中可见或明确的内容，不补固定年龄、身份或授权标签，"
+                            "也不要补写用户没要求的镜头、景别、画风、光线或背景细节。"
+                            "任务需要保留什么、只修改什么，由用户语义和实际图片共同决定，不按单一关键词套模板。"
+                            "多人参考时锁定用户点名的人；用户没有点名时只改一个最直接的主要人物，"
+                            "其他人保持原外观、服装、动作和遮挡关系。只写与最终画面有关的目标说明，"
+                            "不要把人物1、人物2或参考图编号直接写进最终提示词。"
+                            f"\n用户要求：{prompt}"
+                        ),
+                    ]
+                    for index, image in enumerate(images, 1):
+                        reference_content.extend(
+                            [
+                                text_content(f"<参考图 {index}>"),
+                                image_content(image),
+                            ]
+                        )
+                    messages[1]["content"] = reference_content
+                else:
+                    messages[1]["content"] = (
+                        "这是纯文生图，没有参考图。不要写“参考图保留”“保持原图”或类似句式。"
+                        "只输出一段简洁的中文正向画面描述，严格服从用户明确给出的主体、动作、"
+                        "穿着或裸露状态、场景和修改结果。"
+                        "用户没有要求时，不要自行添加年龄、身份、授权、镜头、景别、画风、"
+                        "光线方向、背景陈设或摄影参数。\n"
+                        f"用户要求：{prompt}"
+                    )
             if comic_strong and images:
                 # Ground visual identity before exposing the model to story stereotypes.
                 bindings = prompt.split('\n\n',1)[0]
@@ -304,6 +380,8 @@ class DapaoLocalH3Prompt(io.ComfyNode):
                     messages.append({'role':'user', 'content':lettering_hint})
             response, _ = _create_completion(llm, messages, params)
             result = _reply(response)
+            if selected == "qwen-image-intent-bridge":
+                result = _strip_default_identity_labels(result, prompt)
             issues = output_issues(result, mode, duration)
             if issues:
                 messages.extend([
@@ -312,6 +390,8 @@ class DapaoLocalH3Prompt(io.ComfyNode):
                 ])
                 response, _ = _create_completion(llm, messages, params)
                 result = _reply(response)
+                if selected == "qwen-image-intent-bridge":
+                    result = _strip_default_identity_labels(result, prompt)
                 if output_issues(result, mode, duration):
                     raise RuntimeError("模型未返回正文。请关闭思考，或提高上下文长度和最大输出tokens后重试。")
             if selected == 'moss-comic-director-local':

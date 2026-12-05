@@ -149,3 +149,7 @@ async def install_dapao_local_skills(request: aiohttp.web.Request):
         return aiohttp.web.json_response({"error": str(error)}, status=status)
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
+
+from . import manga_series_llm
+NODE_CLASS_MAPPINGS.update(manga_series_llm.NODE_CLASS_MAPPINGS)
+NODE_DISPLAY_NAME_MAPPINGS.update(manga_series_llm.NODE_DISPLAY_NAME_MAPPINGS)
