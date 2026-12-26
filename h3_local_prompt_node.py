@@ -241,6 +241,11 @@ class DapaoLocalH3Prompt(io.ComfyNode):
             if skill == "portrait-photo-style" and not images:
                 return io.NodeOutput("无参考图，按本次拍摄要求自主设计摄影风格。", skill, "text-to-image", "")
             prompt_bridge_skills = {"moss-dual-image-prompt", "qwen-image-intent-bridge"}
+            if skill == "h3-product-commercial":
+                if not images:
+                    raise ValueError("电商广告需要产品主图。")
+                if not prompt.strip():
+                    prompt = "根据主图可见设计特点自动策划产品广告。"
             if not prompt.strip():
                 if skill in prompt_bridge_skills and images:
                     prompt = "按实际参考观察还原单幅画面，输出可直接生图的中文提示词。"
@@ -260,6 +265,10 @@ class DapaoLocalH3Prompt(io.ComfyNode):
                 if selected_images is not None:
                     images = selected_images
             videos = _autogrow_values(reference_videos)
+            style_clips,style_mode,treatment,style_report=[],"","",""
+            if skill=="h3-product-commercial":
+                from .h3_local.ad_style import split_refs,style_notes,style_result,sound_refs
+                prompt,style_clips,videos,style_mode=split_refs(prompt,videos)
             _validate_reference_images(images)
             details = _reference_video_details(videos, video_sample_frames_per_sec)
             settings = _model_settings(model)
@@ -277,9 +286,17 @@ class DapaoLocalH3Prompt(io.ComfyNode):
                 mode = "reference-image"
             if skill in prompt_bridge_skills:
                 mode = "reference-image" if images else "text-to-image"
+            if skill == "h3-product-commercial":
+                mode = "ref2va"
             if mode is None:
                 mode = parse_mode_selection(_route(llm, mode_router_prompt(prompt, len(images)), seed, 32), len(images))
-            content, summary = _user_content(prompt, duration, images, details, mode)
+            if skill=="h3-product-commercial":
+                from .h3_local.ad_style import commercial_content,hero_note,director_brief
+                from .h3_local.ad_previs import guide_slot
+                content=commercial_content(director_brief(prompt),duration,images,details,guide_slot(prompt,len(videos)))
+                summary=""
+            else:
+                content, summary = _user_content(prompt, duration, images, details, mode)
             selected = skill
             if selected == "auto":
                 selected = parse_skill_selection(_route(llm, router_prompt(prompt, mode, summary), seed, 96))
@@ -292,6 +309,53 @@ class DapaoLocalH3Prompt(io.ComfyNode):
                         {"role": "user", "content": user_content}]
             params = {**_sampling_settings(settings["think"]), "seed": seed,
                       "max_tokens": int(max_tokens), "stream": False}
+            if selected == "h3-product-commercial":
+                params.update(temperature=0.43, presence_penalty=0.0, top_p=0.9)
+                from .h3_local.ad_scene import solo_only, visual_issues, direction
+                from .h3_local.ad_voice import instructions, decide, dialogue_issues, copy_problems, review_exchange, overlay_issues, separate_promotion
+                from .h3_local.ad_previs import guide_slot,plan_guide,compare_proxy,guide_instruction,guide_issues,finish_guide
+                import json
+                slot = guide_slot(prompt,len(videos))
+                guide = None
+                brief=prompt.partition("用户说明：")[2].split("\nAD_SOUND_SETTINGS=")[0].strip()
+                solo=(len(images)==1 and brief=="根据主图和参考自主策划有声商品短片。" and '"mode": "TALK"' not in prompt) or solo_only(instructions(brief))
+                solo_rule="这次纯商品展示。除图1的商品及自然环境外不安排任何人、手、影子、人脸或使用动作。以光线、镜头和可见部件讲故事，强调商品的基本用途。没有用户要求就不要加人物，不要改变开合。不影响画外音。" if solo else ""
+                if solo:
+                    content.append(text_content(solo_rule))
+                if style_clips or videos or len(images)>1:
+                    hero=hero_note(llm,images,params,_create_completion,_reply)
+                    if hero:
+                        content.insert(1,text_content(hero))
+                if style_clips:
+                    treatment,style_report=style_notes(llm,style_clips,style_mode,bool(slot),duration,params,_create_completion,_reply)
+                    content.append(text_content("普通样片已转为以下摄影手法，按需要融入画面。不可引用样片编号或复制其中人物、场景、标识和商品。白模若存在只服从白模的切点和机位。"+treatment))
+                if slot:
+                    guide=plan_guide(llm,videos[slot-1],slot,duration,params,_create_completion,_reply)
+                    guide["fit"]=compare_proxy(llm,images[0],videos[slot-1],params,_create_completion,_reply) if images else "UNKNOWN"
+                    content.append(text_content("白模实测节奏供声音导演判断。每镜持续秒数："+ " / ".join(f"{float(b)-float(a):.2f}" for a,b in guide["times"])+"。以此选择停顿和声音重心，不使用代理外观。"))
+                ad_plan, rule = decide(llm, prompt, content, params, _create_completion, _reply, duration,guide,solo,single_still=len(images)==1 and not (style_clips or videos or guide),multi_still=len(images)>1 and not (style_clips or videos or guide))
+                if solo and not ad_plan.get("visual",{}).get("montage"):
+                    rule+="\n"+solo_rule+" 所有镜头中保持参考图的开合与摆放状态。无手时物品不能自己开关、移动、喷洒、饮用或伸缩。让镜头移动，结尾清楚呈现原图中的实物与用途。"
+
+                scene=ad_plan.get("visual",{})
+                if len(images)>1 and not solo and not scene.get("refs"):
+                    from .h3_local.ad_refs import supplementary_dress, dress_rule
+                    styling=supplementary_dress(llm,brief,content,len(images),scene,params,_create_completion,_reply)
+                    if styling:
+                        rule+="\n"+dress_rule(styling)
+                        if styling.get("styling"):
+                            ad_plan["beat"]=ad_plan.get("beat","")+" · 造型 "+styling["styling"]
+                if scene.get("no_indicators"):
+                    rule+="\n实物保真：不得添加主图未证实的指示灯、控件、数字读数或灯色变化。保护功能只放在旁白。镜头用动作结果衔接，换角度拍手与产品的接触、介质状态和使用场景，避免用光效演示内部电路。"
+                if scene:
+                    rule+="\n原需求的画面指令（不受声音方式、商品图数量影响，白模与明确约束优先）：\n"+direction(scene)
+                if slot:
+                    rule+="\n"+guide_instruction(guide)
+                    if guide["fit"]=="DIFFERENT":
+                        rule+="\n实物与代理外形差异明显。必须在 subject_definitions 和 retention_analysis 明确用图1的真实宽高比例、轮廓和已有细节，禁止移植代理的标识或结构。只借切镜和相对运动。"
+                if isinstance(messages[1]["content"],list):
+                    messages[1]["content"].append(text_content("本次声音导演指令（优先执行）：" + rule))
+                    messages[1]["content"]=separate_promotion(messages[1]["content"],brief,ad_plan)
             if selected == 'moss-manga-continuity-audit':
                 from .manga_script_audit import audit_script
                 result, audit_notes = audit_script(llm, prompt, messages[0]['content'], params, _create_completion, _reply)
@@ -383,6 +447,15 @@ class DapaoLocalH3Prompt(io.ComfyNode):
             if selected == "qwen-image-intent-bridge":
                 result = _strip_default_identity_labels(result, prompt)
             issues = output_issues(result, mode, duration)
+            if selected=="h3-product-commercial":
+                from .h3_local.ad_montage import cut_labels, rebuild
+                cuts=scene if not scene.get("edit_count") else {"montage":[None]*scene["edit_count"]}
+                result=cut_labels(result,cuts)
+                issues=list(issues or [])+dialogue_issues(result,ad_plan)+copy_problems(result,ad_plan,prompt)+overlay_issues(result,brief)+visual_issues(result,scene)
+                if guide:
+                    issues+=guide_issues(result,guide)
+                if ad_plan["mode"]=="VO" and (re.search(r"<d>",result,re.I) or not re.search(r"(?im)^\s*voiceover_cn\s*[:：]\s*[^\s]+",result)):
+                    issues=list(issues)+["Write voiceover_cn: followed by the actual Chinese ad voiceover. No spoken <d> tag."]
             if issues:
                 messages.extend([
                     {"role": "assistant", "content": result},
@@ -403,6 +476,46 @@ class DapaoLocalH3Prompt(io.ComfyNode):
                     raise RuntimeError('漫画交稿整理未返回正文，请重试。')
                 result = refined
             failed = False
+            if selected=="h3-product-commercial" and "AD_SOUND_SETTINGS=" in prompt:
+                if ad_plan.get("spoken") and len(re.findall(r"<d>.*?</d>",result,re.S|re.I))==1:
+                    result=re.sub(r"<d>.*?</d>",lambda _:"<d>"+ad_plan.pop("spoken")+"</d>",result,count=1,flags=re.S|re.I)
+                result=review_exchange(llm,result,ad_plan,prompt,params,_create_completion,_reply)
+                if overlay_issues(result,brief):
+                    raise ValueError("本次分镜仍包含用户禁止的新增文字或促销界面，已停止送入视频模型。可换一个提示词种子重试。")
+                safety=copy_problems(result,ad_plan,prompt)
+                if safety:
+                    raise ValueError(safety[0]+"请在商品说明中明确真实信息或换一颗提示词种子。")
+                if dialogue_issues(result,ad_plan):
+                    raise ValueError("出镜人物的台词语言或标记不一致，请明确谁先说、谁回应。")
+                result=cut_labels(result,cuts)
+                gaps=visual_issues(result,scene)
+                if gaps:
+                    # One focused repair, never render a known static fallback as a successful actor spot.
+                    repair=[messages[0],messages[1],{"role":"assistant","content":result},
+                            {"role":"user","content":"Return the complete corrected eight fields. "+ " ".join(gaps)+"\n"+direction(scene)}]
+                    response,_=_create_completion(llm,repair,{**params,"temperature":.24})
+                    result=_reply(response)
+                    result=cut_labels(result,cuts)
+                    if scene.get("montage") and visual_issues(result,scene):
+                        result=rebuild(llm,result,scene,params,_create_completion,_reply)
+                    if (visual_issues(result,scene) or dialogue_issues(result,ad_plan) or copy_problems(result,ad_plan,prompt)
+                            or overlay_issues(result,brief) or output_issues(result,mode,duration)
+                            or (guide and guide_issues(result,guide))):
+                        raise ValueError("分镜复核仍缺少必要的角色、动作、切镜或机位变化。已停止生成，请换一个导演种子。")
+                if guide:
+                    result=finish_guide(result,guide)
+                    ad_plan["guide_fit"]=guide["fit"]
+                    ad_plan["beat"]="白模 <Video "+str(slot)+"> · "+str(len(guide['times']))+" 镜，逐镜机位见 #602。"+ad_plan.get("beat","")
+                result=sound_refs(result,prompt,ad_plan["mode"])
+                if style_report:
+                    result=style_result(result,treatment,style_report)
+                from .h3_local.ad_refs import clean_cuts
+                result=clean_cuts(result,scene)
+                from .h3_local.ad_emotion import match_score
+                match_score(llm,prompt,ad_plan,result,params,_create_completion,_reply,guide)
+                if ad_plan.get("copy") and ad_plan["mode"]=="VO":
+                    result=re.split(r"(?im)^\s*[*# ]*voiceover_cn[* ]*[:：]",result,maxsplit=1)[0].rstrip()+"\nvoiceover_cn:\n"+ad_plan.pop("copy")
+                result="AD_SOUND_PLAN="+json.dumps(ad_plan,ensure_ascii=False)+"\n"+result
             return io.NodeOutput(result, selected, mode, visual_facts)
         finally:
             if failed or force_unload_model or _should_unload(model):
