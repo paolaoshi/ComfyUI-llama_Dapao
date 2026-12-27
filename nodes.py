@@ -6,6 +6,7 @@ import base64
 import re
 import sys
 import inspect
+from functools import wraps
 
 import numpy as np
 import torch
@@ -15,6 +16,7 @@ import folder_paths
 import comfy.model_management as mm
 
 from .gguf_layers import get_layer_count, get_gguf_model_info
+from . import qwen4
 from .cqdm import cqdm
 
 # ── LLM 文件夹注册 ──────────────────────────────────────────────────────────
@@ -33,6 +35,10 @@ any_type = AnyType("*")
 # ── 按需 import 各 ChatHandler（兼容不同版本 llama-cpp-python）──────────────
 import llama_cpp
 from llama_cpp import Llama
+try:
+    from llama_cpp.llama_chat_format import GenericMTMDChatHandler
+except ImportError:
+    GenericMTMDChatHandler = None
 
 try:
     from llama_cpp import GGML_TYPE_Q8_0
@@ -110,6 +116,7 @@ CHAT_HANDLERS = [
     "Gemma3", "Gemma4",
     "Qwen2.5-VL",
     "Qwen3.8",
+    qwen4.HANDLER,
     "Qwen3-VL", "Qwen3-VL-Thinking",
     "Qwen3.5", "Qwen3.5-Thinking",
     "GLM-4.6V", "GLM-4.6V-Thinking", "GLM-4.1V-Thinking",
@@ -127,6 +134,7 @@ _QWEN_HANDLER_ARCHITECTURES = {
 }
 
 _QWEN_ARCHITECTURE_HANDLERS = {
+    "qwen4exp": qwen4.HANDLER,
     "qwen2vl": "Qwen2.5-VL",
     "qwen3vl": "Qwen3-VL",
     "qwen35": "Qwen3.5",
@@ -205,6 +213,50 @@ def _validate_qwen38_backend():
         )
 
 
+def _validate_qwen4_backend(vision):
+    version = _llama_cpp_version()
+    parsed = _version_tuple(version)
+    if (parsed and parsed < (0, 4, 10)) or (vision and GenericMTMDChatHandler is None):
+        raise RuntimeError(
+            f"当前 llama-cpp-python {version} 不能用于此 Qwen4 配置。"
+            "请使用支持 Qwen4 分词器和视觉投影的 JamePeng 版本（已验证 0.4.12），"
+            "选择匹配 Python 与 CUDA 的安装包，安装后重启 ComfyUI。"
+        )
+
+
+class _Qwen4ThinkingLlama(Llama):
+    """Keep the template's special end-of-thought token until the reply is split."""
+
+    def detokenize(self, tokens, prev_tokens=None, special=False):
+        return super().detokenize(tokens, prev_tokens=prev_tokens, special=special or prev_tokens is not None)
+
+    @wraps(Llama.create_chat_completion)
+    def create_chat_completion(self, *args, **kwargs):
+        response = super().create_chat_completion(*args, **kwargs)
+        if isinstance(response, dict):
+            for choice in response["choices"]:
+                message = choice["message"]
+                message["content"] = qwen4.final_answer(message.get("content"))
+        return response
+
+
+def local_chat_options(model_file, handler, projection, thinking, inputs, *, images=False):
+    handler, projection = qwen4.resolve(model_file, handler, projection, images=images)
+    def choice(key, fallback):
+        # The batch node receives each widget as a list from ComfyUI.
+        value = inputs.get(key, fallback)
+        if isinstance(value, (list, tuple)):
+            return value[0] if value else fallback
+        return value
+
+    if handler == qwen4.HANDLER:
+        effort = qwen4.effort(choice(qwen4.EFFORT, "高"), thinking)
+        thinking = effort != "off"
+    else:
+        effort = normalize_qwen38_reasoning_effort(choice("🧠Qwen3.8推理强度", "关闭"))
+    return handler, projection, thinking, effort
+
+
 def _normalize_handler_name(handler_name):
     """Migrate the temporary Qwen3-8B label used by older workflows."""
     return "Qwen3.8" if handler_name == "Qwen3-8B" else handler_name
@@ -237,6 +289,9 @@ def _select_inference_strategy(frame_count, has_video_input, has_audio_input, us
 
 def _validate_multimodal_pair(model_path, model_file, handler_name, mmproj_path, mmproj_file):
     """Reject incompatible model/handler/mmproj combinations before native loading."""
+    if handler_name == qwen4.HANDLER:
+        qwen4.validate(model_path, mmproj_path)
+        return
     if not mmproj_path or handler_name == "None":
         return
 
@@ -447,14 +502,14 @@ def _create_qwen38_mm_handler(
     raise last_error or RuntimeError("创建 Qwen3.8 多模态处理器失败。")
 
 
-def _create_qwen38_text_handler(llm, *, enable_thinking, preserve_thinking, reasoning_effort):
+def _create_qwen_text_handler(llm, *, enable_thinking, preserve_thinking, reasoning_effort):
     if Jinja2ChatFormatter is None or chat_formatter_to_chat_completion_handler is None:
-        raise RuntimeError("当前 llama-cpp-python 不支持 Qwen3.8 聊天模板，请升级 llama-cpp-python。")
+        raise RuntimeError("当前 llama-cpp-python 不支持千问聊天模板，请升级 llama-cpp-python。")
 
     metadata = getattr(llm, "metadata", {}) or {}
     chat_template = metadata.get("tokenizer.chat_template")
     if not chat_template:
-        raise RuntimeError("Qwen3.8 GGUF 缺少 tokenizer.chat_template。")
+        raise RuntimeError("千问 GGUF 缺少 tokenizer.chat_template。")
 
     model = getattr(llm, "_model", None)
 
@@ -475,7 +530,7 @@ def _create_qwen38_text_handler(llm, *, enable_thinking, preserve_thinking, reas
         stop_token_ids=stop_token_ids,
     )
 
-    def qwen38_formatter(*, messages, **kwargs):
+    def qwen_formatter(*, messages, **kwargs):
         kwargs.update(
             enable_thinking=enable_thinking,
             preserve_thinking=preserve_thinking,
@@ -483,10 +538,35 @@ def _create_qwen38_text_handler(llm, *, enable_thinking, preserve_thinking, reas
         )
         return formatter(messages=messages, **kwargs)
 
-    return chat_formatter_to_chat_completion_handler(qwen38_formatter)
+    return chat_formatter_to_chat_completion_handler(qwen_formatter)
+
+
+# Compatibility with other nodes importing the original helper.
+_create_qwen38_text_handler = _create_qwen_text_handler
 
 
 # ── 主节点 ───────────────────────────────────────────────────────────────────
+def unload_on_error(function):
+    """Honor the single-node unload switch on interruption or failed inference."""
+    @wraps(function)
+    def run(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except Exception:
+            unload = kwargs.get("⚡推理后卸载模型")
+            model = kwargs.get("🤖模型文件")
+            if isinstance(unload, (list, tuple)):
+                unload = unload[0] if unload else False
+            if isinstance(model, (list, tuple)):
+                model = model[0] if model else None
+            config = DapaoLlamaStorage.current_config or {}
+            if unload and model and config.get("model_file") == model and config.get("handler_name") == qwen4.HANDLER:
+                DapaoLlamaStorage.clean()
+                mm.soft_empty_cache()
+            raise
+    return run
+
+
 class Dapao_LlamaChat:
     CATEGORY = "🍭大炮-llama-cpp"
     RETURN_TYPES = ("STRING", "STRING", "INT")
@@ -496,8 +576,7 @@ class Dapao_LlamaChat:
     @classmethod
     def INPUT_TYPES(cls):
         llm_files = folder_paths.get_filename_list("LLM")
-        mmproj_files = ["None"] + [f for f in llm_files if "mmproj" in f.lower()]
-        model_files = [f for f in llm_files if "mmproj" not in f.lower()]
+        model_files, mmproj_files = qwen4.model_choices(llm_files)
 
         return {
             "required": {
@@ -537,6 +616,7 @@ class Dapao_LlamaChat:
                 "⚡推理后卸载模型": ("BOOLEAN", {"default": False}),
             },
             "optional": {
+                qwen4.EFFORT: qwen4.effort_input(),
                 "🖼️图像1": ("IMAGE",),
                 "🖼️图像2": ("IMAGE",),
                 "🖼️图像3": ("IMAGE",),
@@ -563,11 +643,18 @@ class Dapao_LlamaChat:
                     preserve_thinking=False, cpu_moe=False, n_cpu_moe=0,
                     model_family=None):
         handler_name = _normalize_handler_name(handler_name)
-        reasoning_effort = normalize_qwen38_reasoning_effort(reasoning_effort)
-        model_path = os.path.join(folder_paths.models_dir, "LLM", model_file)
+        handler_name, mmproj_file = qwen4.resolve(model_file, handler_name, mmproj_file)
+        if handler_name == qwen4.HANDLER:
+            _validate_qwen4_backend(mmproj_file not in qwen4.NO_PROJECTION)
+            reasoning_effort = qwen4.effort(reasoning_effort, think_mode)
+            think_mode = reasoning_effort != "off"
+        else:
+            reasoning_effort = normalize_qwen38_reasoning_effort(reasoning_effort)
+        model_path = folder_paths.get_full_path_or_raise("LLM", model_file)
+        model_parts = qwen4.shards(model_path)
         mmproj_path = None
-        if mmproj_file and mmproj_file != "None":
-            mmproj_path = os.path.join(folder_paths.models_dir, "LLM", mmproj_file)
+        if mmproj_file not in qwen4.NO_PROJECTION:
+            mmproj_path = folder_paths.get_full_path_or_raise("LLM", mmproj_file)
 
         if handler_name == "Qwen3.8":
             _validate_qwen38_backend()
@@ -580,7 +667,7 @@ class Dapao_LlamaChat:
         layer_count = get_layer_count(model_path) or 32
         n_gpu_layers = -1 if n_gpu_layers_override is None else int(n_gpu_layers_override)
         if n_gpu_layers_override is None and vram_limit_gb != -1:
-            model_size_gb = os.path.getsize(model_path) * 1.55 / (1024 ** 3)
+            model_size_gb = sum(os.path.getsize(p) for p in model_parts) * 1.55 / (1024 ** 3)
             layer_size_gb = model_size_gb / layer_count
 
             if mmproj_path:
@@ -716,7 +803,7 @@ class Dapao_LlamaChat:
             elif handler_name == "MiniCPM-v2.6":
                 chat_handler = MiniCPMv26ChatHandler(**kwargs)
 
-        elif handler_name not in ("None", "Qwen3.8", "Qwen3.5", "Qwen3.5-Thinking"):
+        elif handler_name not in ("None", qwen4.HANDLER, "Qwen3.8", "Qwen3.5", "Qwen3.5-Thinking"):
             # 无 mmproj 但有 handler（纯文本模式下某些 handler 可无 mmproj）
             pass
 
@@ -749,7 +836,7 @@ class Dapao_LlamaChat:
             if type_v is not None:
                 llama_kwargs["type_v"] = type_v
 
-            if model_family == "Qwen3.6-VL":
+            if model_family in ("Qwen3.6-VL", qwen4.FAMILY):
                 wants_cpu_moe = bool(cpu_moe)
                 wants_n_cpu_moe = int(n_cpu_moe or 0) > 0 and not wants_cpu_moe
                 if wants_cpu_moe:
@@ -767,7 +854,8 @@ class Dapao_LlamaChat:
                         )
                     llama_kwargs["n_cpu_moe"] = int(n_cpu_moe)
 
-            llm = Llama(**llama_kwargs)
+            backend = _Qwen4ThinkingLlama if handler_name == qwen4.HANDLER and think_mode else Llama
+            llm = backend(**llama_kwargs)
             try:
                 gpu_available = bool(llama_cpp.llama_supports_gpu_offload())
             except Exception:
@@ -786,13 +874,25 @@ class Dapao_LlamaChat:
                     flush=True,
                 )
 
-            if handler_name == "Qwen3.8":
+            if handler_name in ("Qwen3.8", qwen4.HANDLER):
                 chat_template = (getattr(llm, "metadata", {}) or {}).get(
                     "tokenizer.chat_template"
                 )
                 if not chat_template:
-                    raise RuntimeError("Qwen3.8 GGUF 缺少 tokenizer.chat_template。")
-                if mmproj_path:
+                    raise RuntimeError(f"{handler_name} GGUF 缺少 tokenizer.chat_template。")
+                if mmproj_path and handler_name == qwen4.HANDLER:
+                    # Generic MTMD translates Qwen4 image placeholders itself.
+                    chat_handler = GenericMTMDChatHandler(
+                        chat_format=chat_template, mmproj_path=mmproj_path,
+                        image_min_tokens=image_min_tokens, image_max_tokens=image_max_tokens,
+                        use_gpu=n_gpu_layers != 0, verbose=False,
+                        extra_template_arguments={
+                            "reasoning_effort": reasoning_effort,
+                            "enable_thinking": think_mode,
+                            "preserve_thinking": bool(preserve_thinking),
+                        },
+                    )
+                elif mmproj_path:
                     chat_handler = _create_qwen38_mm_handler(
                         mmproj_path,
                         enable_thinking=think_mode and reasoning_effort != "off",
@@ -803,7 +903,7 @@ class Dapao_LlamaChat:
                         image_max_tokens=image_max_tokens,
                     )
                 else:
-                    chat_handler = _create_qwen38_text_handler(
+                    chat_handler = _create_qwen_text_handler(
                         llm,
                         enable_thinking=think_mode and reasoning_effort != "off",
                         preserve_thinking=bool(preserve_thinking),
@@ -835,7 +935,7 @@ class Dapao_LlamaChat:
                 llm.close()
             if isinstance(load_error, ValueError) and "Failed to load model from file" in str(load_error):
                 try:
-                    model_size_gb = os.path.getsize(model_path) / (1024 ** 3)
+                    model_size_gb = sum(os.path.getsize(p) for p in model_parts) / (1024 ** 3)
                 except OSError:
                     model_size_gb = None
                 try:
@@ -918,6 +1018,7 @@ class Dapao_LlamaChat:
         }
         return llm
 
+    @unload_on_error
     def run(self, unique_id, **kwargs):
         model_file       = kwargs["🤖模型文件"]
         handler_name     = _normalize_handler_name(kwargs["🔌对话处理器"])
@@ -937,9 +1038,6 @@ class Dapao_LlamaChat:
         top_k            = kwargs["🔝top_k"]
         repeat_penalty   = kwargs["🔁重复惩罚"]
         think_mode       = kwargs["🧠思考模式"]
-        reasoning_effort = normalize_qwen38_reasoning_effort(
-            kwargs.get("🧠Qwen3.8推理强度", "关闭")
-        )
         save_states      = kwargs["💾保存对话历史"]
         force_offload    = kwargs["⚡推理后卸载模型"]
         uid              = str(unique_id)
@@ -958,6 +1056,11 @@ class Dapao_LlamaChat:
         all_image_tensors = [t for t in image_slots + video_slots if t is not None]
         has_video_input = any(t is not None for t in video_slots)
         active_audio = [a for a in audio_slots if a is not None]
+        handler_name, mmproj_file, think_mode, reasoning_effort = local_chat_options(
+            model_file, handler_name, mmproj_file, think_mode, kwargs, images=bool(all_image_tensors)
+        )
+        if handler_name == qwen4.HANDLER and active_audio:
+            raise ValueError("Qwen4 当前支持文字、图片和视频抽帧，请断开音频输入。")
         input_frame_count = min(
             max_frames,
             sum(int(tensor.shape[0]) for tensor in all_image_tensors),
@@ -1125,7 +1228,7 @@ class Dapao_LlamaChat:
             print("[大炮-llama] 卸载模型")
             DapaoLlamaStorage.clean()
             mm.soft_empty_cache()
-        elif handler_name in ("Qwen3.8", "Qwen3.5", "Qwen3.5-Thinking", "Qwen3-VL", "Qwen3-VL-Thinking"):
+        elif handler_name in (qwen4.HANDLER, "Qwen3.8", "Qwen3.5", "Qwen3.5-Thinking", "Qwen3-VL", "Qwen3-VL-Thinking"):
             # 这些模型需要手动清空 KV cache，否则下次推理会出错
             try:
                 llm.n_tokens = 0

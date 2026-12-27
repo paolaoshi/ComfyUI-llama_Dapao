@@ -19,10 +19,11 @@ import comfy.model_management as mm
 from .gguf_layers import get_layer_count
 from .cqdm import cqdm
 from .caption_options import Dapao_LlamaCaptionOptions
+from . import qwen4
 # 复用主节点的存储和工具函数
 from .nodes import (
     DapaoLlamaStorage, CHAT_HANDLERS, AnyType, QWEN38_REASONING_OPTIONS,
-    normalize_qwen38_reasoning_effort,
+    local_chat_options, unload_on_error,
     tensor2pil, scale_image, image2base64,
 )
 
@@ -75,8 +76,7 @@ class Dapao_LlamaCaption:
     @classmethod
     def INPUT_TYPES(cls):
         llm_files = folder_paths.get_filename_list("LLM")
-        mmproj_files = ["None"] + [f for f in llm_files if "mmproj" in f.lower()]
-        model_files = [f for f in llm_files if "mmproj" not in f.lower()]
+        model_files, mmproj_files = qwen4.model_choices(llm_files)
 
         return {
             "required": {
@@ -105,6 +105,7 @@ class Dapao_LlamaCaption:
                 "⚡推理后卸载模型": ("BOOLEAN", {"default": False}),
             },
             "optional": {
+                qwen4.EFFORT: qwen4.effort_input(),
                 "🖼️图像1": ("IMAGE",),
                 "🖼️图像2": ("IMAGE",),
                 "🖼️图像3": ("IMAGE",),
@@ -120,6 +121,7 @@ class Dapao_LlamaCaption:
             },
         }
 
+    @unload_on_error
     def run(self, unique_id, **kwargs):
         model_file       = kwargs["🤖模型文件"]
         handler_name     = kwargs["🔌对话处理器"]
@@ -161,6 +163,9 @@ class Dapao_LlamaCaption:
             kwargs.get("🖼️图像7"), kwargs.get("🖼️图像8"),
         ]
         all_tensors = [t for t in image_slots if t is not None]
+        handler_name, mmproj_file, think_mode, reasoning_effort = local_chat_options(
+            model_file, handler_name, mmproj_file, think_mode, kwargs, images=bool(all_tensors)
+        )
 
         frame_list = []
         for tensor in all_tensors:
@@ -177,7 +182,7 @@ class Dapao_LlamaCaption:
             "image_min_tokens": image_min_tokens,
             "image_max_tokens": image_max_tokens,
             "think_mode": think_mode,
-            "reasoning_effort": normalize_qwen38_reasoning_effort(kwargs.get("🧠Qwen3.8推理强度", "关闭")),
+            "reasoning_effort": reasoning_effort,
         }
         need_load = DapaoLlamaStorage.llm is None or DapaoLlamaStorage.current_config != load_config
 
@@ -236,7 +241,7 @@ class Dapao_LlamaCaption:
         if force_offload:
             DapaoLlamaStorage.clean()
             mm.soft_empty_cache()
-        elif handler_name in ("Qwen3.8", "Qwen3.5", "Qwen3.5-Thinking", "Qwen3-VL", "Qwen3-VL-Thinking"):
+        elif handler_name in (qwen4.HANDLER, "Qwen3.8", "Qwen3.5", "Qwen3.5-Thinking", "Qwen3-VL", "Qwen3-VL-Thinking"):
             try:
                 llm.n_tokens = 0
                 llm._ctx.memory_clear(True)

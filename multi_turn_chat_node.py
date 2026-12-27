@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import folder_paths
 import comfy.model_management as mm
 from PIL import Image
+from . import qwen4
 
 from .nodes import (
     DapaoLlamaStorage, Dapao_LlamaChat, QWEN38_REASONING_OPTIONS,
@@ -38,7 +39,7 @@ from .skill_runtime import (
 
 STATE_TAG = re.compile(r"<dapao_local_skill_state>\s*(\{.*?\})\s*</dapao_local_skill_state>", re.S)
 CATEGORY = "🍭大炮-llama-cpp"
-MODEL_FAMILIES = ["Qwen3-VL", "Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL"]
+MODEL_FAMILIES = ["Qwen3-VL", "Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", qwen4.FAMILY]
 
 
 def _reset_llm(llm):
@@ -388,6 +389,7 @@ def _ensure_model(params):
         "Qwen3.5-VL": "Qwen3.5",
         "Qwen3.6-VL": "Qwen3.5",
         "Qwen3.8-VL": "Qwen3.8",
+        qwen4.FAMILY: qwen4.HANDLER,
     }[family]
     same = all((
         cfg.get("model_file") == params["model_file"],
@@ -454,15 +456,23 @@ def _model_settings(model) -> dict:
             "如果问题仍存在，请删除旧加载器后重新添加。"
         )
 
-    think = bool(raw.get("think", raw.get("think_mode", False)))
-    reasoning = normalize_qwen38_reasoning_effort(
-        raw.get("reasoning", raw.get("reasoning_effort", "xhigh" if think else "off"))
-    )
+    family = str(raw.get("family", raw.get("model_family", "Qwen3.8-VL")))
+    think = _bool_setting(raw.get("think", raw.get("think_mode", False)))
+    projection = str(raw.get("mmproj_file") or "None")
+    if family == qwen4.FAMILY or qwen4.is_qwen4(model_file):
+        family = qwen4.FAMILY
+        _, projection = qwen4.resolve(model_file, qwen4.HANDLER, projection)
+        reasoning = qwen4.effort(raw.get("reasoning", raw.get("reasoning_effort", "high")), think)
+        think = reasoning != "off"
+    else:
+        reasoning = normalize_qwen38_reasoning_effort(
+            raw.get("reasoning", raw.get("reasoning_effort", "xhigh" if think else "off"))
+        )
     try:
         return {
-            "family": str(raw.get("family", raw.get("model_family", "Qwen3.8-VL"))),
+            "family": family,
             "model_file": model_file,
-            "mmproj_file": str(raw.get("mmproj_file") or "None"),
+            "mmproj_file": projection,
             "n_ctx": int(raw.get("n_ctx", 8192)),
             "n_gpu_layers": int(raw.get("n_gpu_layers", -1)),
             "cache_type_k": str(raw.get("cache_type_k", KV_CACHE_DEFAULT)),
@@ -624,34 +634,29 @@ class DapaoLocalModelLoader:
     @classmethod
     def INPUT_TYPES(cls):
         files = folder_paths.get_filename_list("LLM")
-        models = [
-            name for name in files
-            if "mmproj" not in name.lower() and os.path.splitext(name)[1].lower() == ".gguf"
-        ]
-        projections = ["无"] + [
-            name for name in files
-            if "mmproj" in name.lower() and os.path.splitext(name)[1].lower() == ".gguf"
-        ]
+        models, projections = qwen4.model_choices(
+            (name for name in files if name.lower().endswith(".gguf")), none="无"
+        )
         if not models:
             models = ["（请把GGUF模型放入ComfyUI/models/LLM）"]
         return {"required": {
             "🧬模型系列": (MODEL_FAMILIES, {"default": "Qwen3.8-VL"}),
             "🤖主模型": (models, {"tooltip": "GGUF 主模型，放入 ComfyUI/models/LLM。"}),
-            "🖼️视觉投影mmproj": (projections, {"default": "无", "tooltip": "图片对话必须选择与主模型匹配的 mmproj；纯文本可选“无”。"}),
+            "🖼️视觉投影mmproj": (projections, {"default": "无", "tooltip": "Qwen4 看图可选自动匹配或同版 mmproj，纯文字选无。"}),
             "🧠启用思考": ("BOOLEAN", {"default": False}),
             "🧾保留历史think": ("BOOLEAN", {"default": False, "tooltip": "关闭可减少多轮对话的上下文占用。"}),
             "📐上下文长度": ("INT", {"default": 8192, "min": 1024, "max": 327680, "step": 256}),
             "🎮GPU层数": ("INT", {"default": -1, "min": -1, "max": 9999, "step": 1, "tooltip": "-1=尽可能全部放入GPU，速度最快；0=纯CPU；正数=仅指定层数放入GPU。"}),
             "🗜️KV缓存K类型": (KV_CACHE_OPTIONS, {"default": KV_CACHE_DEFAULT, "tooltip": "F16质量与兼容性优先；Q8_0更省显存，部分大模型可能更快。"}),
             "🗜️KV缓存V类型": (KV_CACHE_OPTIONS, {"default": KV_CACHE_DEFAULT, "tooltip": "F16质量与兼容性优先；Q8_0更省显存，部分大模型可能更快。"}),
-            "🧩MoE专家上CPU": ("BOOLEAN", {"default": False, "tooltip": "仅Qwen3.6-VL生效。显存不足时使用，通常会变慢。"}),
-            "🔢前N层专家上CPU": ("INT", {"default": 0, "min": 0, "max": 256, "step": 1, "tooltip": "仅Qwen3.6-VL生效；开启全部专家上CPU时忽略。"}),
+            "🧩MoE专家上CPU": ("BOOLEAN", {"default": False, "tooltip": "Qwen3.6-VL 和 Qwen4-VL 可用。显存不足时使用，通常会变慢。"}),
+            "🔢前N层专家上CPU": ("INT", {"default": 0, "min": 0, "max": 256, "step": 1, "tooltip": "Qwen3.6-VL 和 Qwen4-VL 可用，开启全部专家上CPU时忽略。"}),
             "🧠Qwen3.8推理强度": (QWEN38_REASONING_OPTIONS, {"default": "关闭", "tooltip": "仅Qwen3.8生效；关闭时不输出思考。"}),
             "🧹推理后卸载模型": ("BOOLEAN", {
                 "default": False,
                 "tooltip": "关闭=模型常驻显存，后续对话更快；开启=每次完成或报错后立即卸载GGUF和mmproj并释放显存，下一轮需要重新加载模型。",
             }),
-        }}
+        }, "optional": {qwen4.EFFORT: qwen4.effort_input()}}
 
     def load(self, **kwargs):
         model_file = str(kwargs["🤖主模型"])
@@ -659,13 +664,17 @@ class DapaoLocalModelLoader:
             raise RuntimeError("没有找到 GGUF 模型，请把模型放入 ComfyUI/models/LLM 后刷新节点。")
         family = str(kwargs.get("🧬模型系列") or "Qwen3.8-VL")
         thinking = bool(kwargs.get("🧠启用思考", False))
-        if family == "Qwen3.8-VL":
+        mmproj_file = str(kwargs.get("🖼️视觉投影mmproj") or "无")
+        if family == qwen4.FAMILY or qwen4.is_qwen4(model_file):
+            family = qwen4.FAMILY
+            _, mmproj_file = qwen4.resolve(model_file, qwen4.HANDLER, mmproj_file)
+            reasoning = qwen4.effort(kwargs.get(qwen4.EFFORT, "高"), thinking)
+        elif family == "Qwen3.8-VL":
             reasoning = normalize_qwen38_reasoning_effort(
                 kwargs.get("🧠Qwen3.8推理强度", "关闭") if thinking else "关闭"
             )
         else:
             reasoning = "xhigh" if thinking else "off"
-        mmproj_file = str(kwargs.get("🖼️视觉投影mmproj") or "无")
         settings = {
             "family": family,
             "model_file": model_file,
@@ -674,12 +683,12 @@ class DapaoLocalModelLoader:
             "n_gpu_layers": int(kwargs["🎮GPU层数"]),
             "cache_type_k": str(kwargs["🗜️KV缓存K类型"]),
             "cache_type_v": str(kwargs["🗜️KV缓存V类型"]),
-            "think": thinking and (family != "Qwen3.8-VL" or reasoning != "off"),
+            "think": thinking and reasoning != "off",
             "preserve_thinking": bool(kwargs.get("🧾保留历史think", False)),
             "reasoning": reasoning,
             "cpu_moe": bool(kwargs.get("🧩MoE专家上CPU", False)),
             "n_cpu_moe": int(kwargs.get("🔢前N层专家上CPU", 0)),
-            "unload_after_run": _bool_setting(kwargs.get("🧹推理后卸载模型", False)),
+            "unload_after_run": _bool_setting(kwargs.get("🧹推理后卸载模型", family == qwen4.FAMILY)),
         }
         llm = _ensure_model(settings)
         return (DapaoLocalModel(llm=llm, settings=settings, chat_handler=DapaoLlamaStorage.chat_handler),)
@@ -753,6 +762,8 @@ class DapaoMultiTurnChat:
         system_base = str(settings.get("系统提示词") or "")
         selected_materials = select_material_mentions(user_text, kwargs.get("📦素材库"))
         visual_materials = current_images or any(item["kind"] in {"image", "video"} for item in selected_materials)
+        if source_settings["family"] == qwen4.FAMILY and any(x["kind"] == "audio" for x in selected_materials):
+            raise ValueError("Qwen4 当前支持文字、图片和视频抽帧，请移除音频引用。")
         if visual_materials and source_settings.get("mmproj_file") in ("", "None", "无"):
             raise RuntimeError("本轮引用了图片或视频，但没有选择mmproj；请加载与主模型匹配的视觉投影。")
 

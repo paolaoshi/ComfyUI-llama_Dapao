@@ -14,7 +14,7 @@ from .multi_turn_chat_node import (
     _sync_model, _model_settings, _release_model, _should_unload,
     _create_completion, _clean_reply, _reset_llm,
 )
-from .nodes import _create_qwen38_text_handler
+from .nodes import _create_qwen_text_handler
 
 REFERENCE_VIDEO_FPS = 24.0
 
@@ -184,7 +184,7 @@ def _strip_default_identity_labels(text: str, request: str) -> str:
 
 def _route(llm, messages, seed, max_tokens):
     # A separate text formatter disables thinking for short routing calls without reloading GGUF.
-    handler = _create_qwen38_text_handler(
+    handler = _create_qwen_text_handler(
         llm, enable_thinking=False, preserve_thinking=False, reasoning_effort="off",
     )
     _reset_llm(llm)

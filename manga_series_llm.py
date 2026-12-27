@@ -18,7 +18,7 @@ from .h3_local.media import image_content, text_content
 from .manga_novel import write_novel
 from .manga_continuity import ensure_visual_bible
 from .manga_visual_review import review_page
-from .nodes import _create_qwen38_text_handler
+from .nodes import _create_qwen_text_handler
 from .multi_turn_chat_node import _reset_llm
 
 SKILL=Path(__file__).parent/'skills'/'manga-series-director'/'SKILL.md'
@@ -67,7 +67,7 @@ def decode_json(text):
 
 def structured_route(llm,messages,seed,max_tokens):
     # Reuse the installed formatter/runtime; constrain only this manga JSON path.
-    handler=_create_qwen38_text_handler(llm,enable_thinking=False,preserve_thinking=False,reasoning_effort='off')
+    handler=_create_qwen_text_handler(llm,enable_thinking=False,preserve_thinking=False,reasoning_effort='off')
     _reset_llm(llm)
     response=handler(llama=llm,messages=messages,seed=seed,max_tokens=max_tokens,
         temperature=0.0,top_p=1.0,top_k=1,min_p=0.0,repeat_penalty=1.0,stream=False,

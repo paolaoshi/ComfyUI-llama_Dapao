@@ -108,6 +108,7 @@ Skill 文件放在插件内的 `skills/`。支持标准的 `skills/<skill-id>/SK
 | Moondream2 | 轻量视觉模型 |
 | MiniCPM-v2.6 / v4.5 | MiniCPM 视觉模型 |
 | Gemma3 / Gemma4 | Google Gemma 视觉模型 |
+| Qwen4 | 本地模型加载器选 `Qwen4-VL`。支持纯文本、单图、多图和视频抽帧，看图需配套 mmproj |
 | Qwen3.8 | Qwen3.8-VL 多模态模型，需要匹配的 mmproj |
 | Qwen2.5-VL / Qwen3-VL | Qwen 视觉模型 |
 | Qwen3.5 | Qwen3.5 多模态模型 |
@@ -118,6 +119,23 @@ Skill 文件放在插件内的 `skills/`。支持标准的 `skills/<skill-id>/SK
 Qwen3.8 官方定位为统一视觉语言模型，GGUF 架构标识为 `qwen35`。主模型和对应 mmproj 都放入 `ComfyUI/models/LLM/`；节点选择 `Qwen3.8` 后可直接进行图像、视频帧和文本推理。推理强度已中文化为“关闭、自动、低、中等、高”，默认关闭；其中“自动/高”对应模型原生的 `xhigh`。
 
 带 `-Thinking` 后缀的处理器默认开启思考模式。
+
+### 千问 4 看图和提示词
+
+使用 [Unsloth 的 Qwen4-35B-A3B UD-Q3_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q3_K_XL) 看图时，把两个分片和[同仓库的 F16 视觉投影](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-F16.gguf) 放入 `ComfyUI/models/LLM` 下同一个子目录，合计约 29.60 GiB。第二片是[必需的查找表](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/engram/README.md)，保留原名。文件大小和运行显存占用不同。
+
+| 用途 | 文件 | 大小 |
+| --- | --- | --- |
+| 主模型，选择这一片 | `Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf` | 18.03 GiB |
+| 查找表，自动加载 | `Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf` | 10.73 GiB |
+| 视觉投影 | `mmproj-F16.gguf`，可重命名为 `mmproj-Qwen4-35B-A3B-F16.gguf` | 0.84 GiB |
+
+1. 刷新页面，在「大炮本地模型加载器」选择主模型，确认模型系列为 `Qwen4-VL`。智能对话、图片反推或批量提示词节点中，对话处理器选 `Qwen4`。
+2. 看图时选「自动匹配（Qwen4）」或手选同版 F16 投影。多份候选无法确定时会提示手选。纯文字可选「无」或 `None`。视频按帧读入，暂不接收音轨。
+3. 将加载器连接到「大炮本地多轮对话」或「本地H3提示词」。多轮对话可以接素材库，用 `@图片1` 引用图片。后续还要出图、出视频时，建议保持「推理后卸载模型」开启。
+4. 默认关闭思考。需要推理时打开思考开关，再选低、高或极高。思考占用输出额度，额度太小会提示调整。下游只接收最终回答。
+
+加载器支持将部分 MoE 专家移到 CPU 以节省显存。分片 GGUF 需放齐全部分片，选择编号 `00001` 的文件。其他版本如果需要额外权重，请按各自模型卡配置。
 
 ## 安装
 
@@ -131,7 +149,7 @@ Qwen3.8 至少需要 JamePeng `llama-cpp-python 0.3.47+`。旧版 `0.3.35` 无�
 missing tensor 'blk.64.ssm_conv1d.weight'
 ```
 
-CPU 用户可直接通过 `requirements.txt` 从源码安装。NVIDIA GPU 用户可先完成节点依赖安装，再从 [JamePeng/llama-cpp-python Releases](https://github.com/JamePeng/llama-cpp-python/releases) 下载与操作系统、Python 版本和 CUDA 版本完全匹配的 `0.3.47+` wheel 覆盖源码构建结果。
+Qwen4 需要支持 `qwen4` 分词器、`qwen4exp` 架构和 `GenericMTMDChatHandler` 的推理库，已验证 JamePeng 0.4.12。CPU 用户可通过 `requirements.txt` 从源码安装。NVIDIA GPU 用户可从 [JamePeng/llama-cpp-python Releases](https://github.com/JamePeng/llama-cpp-python/releases) 下载与系统、Python 和 CUDA 匹配的 wheel。已有其他依赖时可只替换此推理库。
 
 便携 Python 的通用安装方式如下，`python.exe` 应替换为当前 ComfyUI 实际使用的 Python，可在节点报错末尾看到该路径：
 

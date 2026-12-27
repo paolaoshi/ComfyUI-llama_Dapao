@@ -1,10 +1,8 @@
-# Qwen3.8 requires a llama.cpp backend with MTP/NextN tensor support.
-# PyPI currently stops at 0.3.35, so use the maintained fork at a tested commit.
-# This PEP 508 dependency is portable and does not contain a local Python path.
-llama-cpp-python @ git+https://github.com/JamePeng/llama-cpp-python.git@4854c7d305650b6bc9cf2dc805931a5bf2e40dd0
+# Qwen4 needs the qwen4 pre-tokenizer and GenericMTMDChatHandler.
+# JamePeng 0.4.12. Use the matching release wheel for GPU deployments.
+llama-cpp-python @ git+https://github.com/JamePeng/llama-cpp-python.git@39cddf2c13ec27d3890cca82f14998242edd6875
 
-# Source installation builds the CPU backend by default. GPU users should install
-# a matching 0.3.47+ wheel from the release page before installing this node:
+# Source builds default to CPU. For GPU, install the appropriate wheel last:
 # https://github.com/JamePeng/llama-cpp-python/releases
 
 numpy>=1.24.0

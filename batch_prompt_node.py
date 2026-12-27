@@ -17,13 +17,15 @@ from PIL import Image
 
 import folder_paths
 import comfy.model_management as mm
+from . import qwen4
 
 from .nodes import (
     CHAT_HANDLERS,
     DapaoLlamaStorage,
     Dapao_LlamaChat,
     QWEN38_REASONING_OPTIONS,
-    normalize_qwen38_reasoning_effort,
+    local_chat_options,
+    unload_on_error,
     image2base64,
     scale_image,
     tensor2pil,
@@ -175,8 +177,7 @@ class Dapao_LlamaBatchPrompt:
     @classmethod
     def INPUT_TYPES(cls):
         llm_files = folder_paths.get_filename_list("LLM")
-        mmproj_files = ["None"] + [f for f in llm_files if "mmproj" in f.lower()]
-        model_files = [f for f in llm_files if "mmproj" not in f.lower()]
+        model_files, mmproj_files = qwen4.model_choices(llm_files)
 
         return {
             "required": {
@@ -211,6 +212,7 @@ class Dapao_LlamaBatchPrompt:
                 "⚡推理后卸载模型": ("BOOLEAN", {"default": False}),
             },
             "optional": {
+                qwen4.EFFORT: qwen4.effort_input(),
                 "🖼️A组图像": ("IMAGE",),
                 "🖼️B组图像": ("IMAGE",),
                 "🖼️C组图像": ("IMAGE",),
@@ -543,7 +545,7 @@ class Dapao_LlamaBatchPrompt:
 
     @staticmethod
     def _clear_local_cache_if_needed(llm, handler_name):
-        if handler_name in ("Qwen3.8", "Qwen3.5", "Qwen3.5-Thinking", "Qwen3-VL", "Qwen3-VL-Thinking"):
+        if handler_name in (qwen4.HANDLER, "Qwen3.8", "Qwen3.5", "Qwen3.5-Thinking", "Qwen3-VL", "Qwen3-VL-Thinking"):
             try:
                 llm.n_tokens = 0
                 llm._ctx.memory_clear(True)
@@ -730,6 +732,7 @@ class Dapao_LlamaBatchPrompt:
         ])
         return prompts, json.dumps(full_response, ensure_ascii=False, indent=2), info
 
+    @unload_on_error
     def generate_batch_prompts(self, unique_id=None, **kwargs):
         model_file = self._text_input_value(kwargs, "🤖模型文件", "")
         handler_name = self._text_input_value(kwargs, "🔌对话处理器", "None")
@@ -775,15 +778,16 @@ class Dapao_LlamaBatchPrompt:
         }
 
         start_time = time.time()
-        reasoning_effort = normalize_qwen38_reasoning_effort(kwargs.get("🧠Qwen3.8推理强度", "关闭"))
-        llm = self._ensure_model(model_file, handler_name, mmproj_file, n_ctx, vram_limit_gb, image_min_tokens, image_max_tokens, think_mode, reasoning_effort)
-
         groups = {}
         source_report = {}
         for group in GROUP_KEYS:
             groups[group], source_report[group] = self._collect_group_items(kwargs, group)
 
         has_any_images = any(groups[group] for group in GROUP_KEYS)
+        handler_name, mmproj_file, think_mode, reasoning_effort = local_chat_options(
+            model_file, handler_name, mmproj_file, think_mode, kwargs, images=has_any_images
+        )
+        llm = self._ensure_model(model_file, handler_name, mmproj_file, n_ctx, vram_limit_gb, image_min_tokens, image_max_tokens, think_mode, reasoning_effort)
         if not has_any_images:
             result = self._generate_text_only_prompts(llm, model_file, system_prompt, meta_instruction, params, default_count, seed, think_mode)
             if force_offload:

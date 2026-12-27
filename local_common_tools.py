@@ -1,21 +1,25 @@
 """Local GGUF adapters for the prompt tools copied from ComfyUI-dapaoAPI."""
 
+import asyncio
 import contextvars
 import copy
+import threading
 
 import folder_paths
+from . import qwen4
 
 from .nodes import (
     CHAT_HANDLERS,
     DapaoLlamaStorage,
     Dapao_LlamaChat,
     QWEN38_REASONING_OPTIONS,
-    normalize_qwen38_reasoning_effort,
+    local_chat_options,
 )
 
 
 LOCAL_TOOL_CATEGORY = "🍭大炮-llama-cpp"
 _ACTIVE_LOCAL_SETTINGS = contextvars.ContextVar("dapao_local_tool_settings")
+_LOCAL_CHAT_LOCK = threading.Lock()
 _API_MODEL_PLACEHOLDER = "gpt-5.5"
 _VRAM_TOOLTIP = (
     "这是LLM可使用的显存预算，不是预留空间。-1=尝试全部放入GPU，最快但可能因显存不足失败；"
@@ -26,8 +30,7 @@ _VRAM_TOOLTIP = (
 
 def _local_model_inputs():
     llm_files = folder_paths.get_filename_list("LLM")
-    mmproj_files = ["None"] + [name for name in llm_files if "mmproj" in name.lower()]
-    model_files = [name for name in llm_files if "mmproj" not in name.lower()]
+    model_files, mmproj_files = qwen4.model_choices(llm_files)
     return {
         "🤖本地模型文件": (model_files,),
         "🔌本地对话处理器": (CHAT_HANDLERS, {"default": "Qwen3.8"}),
@@ -42,18 +45,20 @@ def _local_model_inputs():
 
 
 def _settings_from_kwargs(kwargs):
+    handler, projection, thinking, effort = local_chat_options(
+        kwargs["🤖本地模型文件"], kwargs["🔌本地对话处理器"], kwargs["🖼️本地mmproj文件"],
+        bool(kwargs["🧠本地思考模式"]), kwargs,
+    )
     return {
         "model_file": kwargs["🤖本地模型文件"],
-        "handler_name": kwargs["🔌本地对话处理器"],
-        "mmproj_file": kwargs["🖼️本地mmproj文件"],
+        "handler_name": handler,
+        "mmproj_file": projection,
         "n_ctx": int(kwargs["📐本地上下文长度"]),
         "vram_limit_gb": float(kwargs["💾本地显存限制(GB)"]),
         "image_min_tokens": int(kwargs["🔢图像最小token"]),
         "image_max_tokens": int(kwargs["🔢图像最大token"]),
-        "think_mode": bool(kwargs["🧠本地思考模式"]),
-        "reasoning_effort": normalize_qwen38_reasoning_effort(
-            kwargs.get("🧠Qwen3.8推理强度", "关闭")
-        ),
+        "think_mode": thinking,
+        "reasoning_effort": effort,
     }
 
 
@@ -73,6 +78,8 @@ def _payload_image_count(messages):
 def _ensure_local_model(settings, payload):
     max_tokens = int(payload.get("max_tokens", 1024))
     image_count = _payload_image_count(payload.get("messages", []))
+    if image_count and settings["handler_name"] == qwen4.HANDLER:
+        qwen4.resolve(settings["model_file"], qwen4.HANDLER, settings["mmproj_file"], images=True)
     n_ctx = settings["n_ctx"]
     if image_count:
         required = settings["image_max_tokens"] * image_count + max_tokens + 512
@@ -112,6 +119,12 @@ class LocalPayloadClient:
             raise RuntimeError("本地模型配置未初始化。")
 
     def chat(self, payload):
+        # Several prompt tools can start concurrent requests on worker threads.
+        # The shared native context must not be reset or closed during decoding.
+        with _LOCAL_CHAT_LOCK:
+            return self._chat_locked(payload)
+
+    def _chat_locked(self, payload):
         llm = _ensure_local_model(self.settings, payload)
         params = {
             "max_tokens": int(payload.get("max_tokens", 1024)),
@@ -130,6 +143,13 @@ class LocalPayloadClient:
                 pass
 
 
+def _unload_qwen4(model_file):
+    with _LOCAL_CHAT_LOCK:
+        active = DapaoLlamaStorage.current_config or {}
+        if active.get("handler_name") == qwen4.HANDLER and active.get("model_file") == model_file:
+            DapaoLlamaStorage.clean()
+
+
 class LocalToolNodeMixin:
     """Replace API credentials with local llama-cpp model controls."""
 
@@ -142,11 +162,13 @@ class LocalToolNodeMixin:
         required.pop("🔑 API密钥", None)
         required.pop("🤖 LLM模型", None)
         schema["required"] = {**_local_model_inputs(), **required}
+        schema.setdefault("optional", {})[qwen4.EFFORT] = qwen4.effort_input()
         return schema
 
     async def generate_prompt(self, **kwargs):
         settings = _settings_from_kwargs(kwargs)
         forwarded = dict(kwargs)
+        forwarded.pop(qwen4.EFFORT, None)
         # The copied business nodes retain their validation and parsing logic.
         # Their API client class is replaced with LocalPayloadClient below.
         forwarded["🔑 API密钥"] = "local-llama-cpp"
@@ -156,6 +178,8 @@ class LocalToolNodeMixin:
             result = await super().generate_prompt(**forwarded)
         finally:
             _ACTIVE_LOCAL_SETTINGS.reset(token)
+            if settings["handler_name"] == qwen4.HANDLER:
+                await asyncio.to_thread(_unload_qwen4, settings["model_file"])
         return _replace_api_info(result, settings["model_file"])
 
 
